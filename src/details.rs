@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Normalized geolocation details returned by a [`GeolocationProvider`].
+/// Normalized geolocation details returned by a
+/// [`GeolocationProvider`](crate::provider::GeolocationProvider).
 ///
 /// All fields except `ip` are optional — a provider may return only a subset
 /// of data depending on its plan and the IP being looked up.
