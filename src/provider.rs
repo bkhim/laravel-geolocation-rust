@@ -4,8 +4,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::details::GeolocationDetails;
 use crate::provider::provider_impl::*;
@@ -168,7 +167,55 @@ impl GeolocationProvider for NullProvider {
     }
 }
 
+/// `MaxMindProvider` — looks up IP addresses using a local MaxMind GeoLite2
+/// MMDB database file. No external network requests are made.
+pub struct MaxMindProvider {
+    reader: maxminddb::Reader<Vec<u8>>,
+}
+
+impl MaxMindProvider {
+    /// Open a MaxMind GeoLite2 MMDB database file from the given path.
+    pub fn new<P: AsRef<std::path::Path>>(path: P) -> Result<Self, ProviderError> {
+        let reader = maxminddb::Reader::open_readfile(path)
+            .map_err(|e| ProviderError::MaxMind(e.to_string()))?;
+        Ok(Self { reader })
+    }
+}
+
+impl Default for MaxMindProvider {
+    fn default() -> Self {
+        // Try the conventional path, fall back gracefully if missing.
+        let path = std::env::var("MAXMIND_DATABASE_PATH").unwrap_or_else(|_| {
+            "/var/www/laravel-rust-test-project/storage/app/geoip/GeoLite2-City.mmdb".to_string()
+        });
+        Self::new(&path)
+            .unwrap_or_else(|e| panic!("Failed to open MaxMind database at {path}: {e}"))
+    }
+}
+
+#[async_trait]
+impl GeolocationProvider for MaxMindProvider {
+    async fn lookup(&self, ip: &str) -> Result<GeolocationDetails, ProviderError> {
+        let ip_addr: std::net::IpAddr = ip
+            .parse()
+            .map_err(|_| ProviderError::InvalidIp(ip.to_string()))?;
+
+        let city: provider_impl::MaxMindCity = self
+            .reader
+            .lookup(ip_addr)
+            .map_err(|e| ProviderError::MaxMind(e.to_string()))?
+            .ok_or_else(|| ProviderError::NoData(format!("no MaxMind data for {ip}")))?;
+
+        Ok(city.into_details(ip))
+    }
+
+    fn name(&self) -> &str {
+        "maxmind"
+    }
+}
+
 /// Internal helper module for provider response deserialization.
+#[allow(dead_code)] // Fields mirror the upstream JSON even when unused.
 mod provider_impl {
     use super::*;
 
@@ -238,48 +285,72 @@ mod provider_impl {
     #[derive(Debug, Deserialize)]
     pub(super) struct IpInfoResponse {
         pub ip: Option<String>,
+        pub hostname: Option<String>,
         pub city: Option<String>,
         pub region: Option<String>,
         pub country: Option<String>,
-        pub country_code: Option<String>,
         pub continent: Option<String>,
         pub continent_code: Option<String>,
         pub region_code: Option<String>,
         pub postal: Option<String>,
-        pub latitude: Option<f64>,
-        pub longitude: Option<f64>,
+        pub loc: Option<String>, // "37.4056,-122.0775"
         pub timezone: Option<String>,
         pub currency: Option<String>,
         pub currency_name: Option<String>,
         pub languages: Option<String>,
-        pub asn: Option<String>,
-        pub org: Option<String>,
+        pub org: Option<String>, // "AS15169 Google LLC"
         pub isp: Option<String>,
         pub proxy: Option<bool>,
         pub tor: Option<bool>,
         pub abuse: Option<bool>,
+        pub anycast: Option<bool>,
     }
 
     impl IpInfoResponse {
         pub(super) fn into_details(self, ip: &str) -> GeolocationDetails {
-            let country_code = self.country_code.clone();
             let country = self.country.clone();
+            // IPinfo's `country` field IS the ISO 3166-1 alpha-2 code (e.g. "US").
+            let country_code = self.country.clone();
+            let continent = self.continent.clone();
             let continent_code = self.continent_code.clone();
             let region = self.region.clone();
             let city = self.city.clone();
             let postal_code = self.postal.clone();
-            let latitude = self.latitude;
-            let longitude = self.longitude;
             let timezone = self.timezone.clone();
             let currency_code = self.currency.clone();
-            let isp = self.isp.clone();
             let org = self.org.clone();
-            let asn = self.asn.clone();
+
+            // Parse ASN from org string: "AS15169 Google LLC" -> asn="AS15169", asn_name="Google LLC"
+            let (asn, asn_name) = self
+                .org
+                .as_deref()
+                .map(|org| {
+                    let parts: Vec<&str> = org.splitn(2, ' ').collect();
+                    (
+                        parts.first().map(|s| s.to_string()),
+                        parts.get(1).map(|s| s.to_string()),
+                    )
+                })
+                .unwrap_or((None, None));
+
+            // Parse latitude/longitude from loc string: "37.4056,-122.0775"
+            let (latitude, longitude) = self
+                .loc
+                .as_deref()
+                .map(|loc| {
+                    let parts: Vec<&str> = loc.split(',').collect();
+                    let lat = parts.first().and_then(|s| s.parse::<f64>().ok());
+                    let lon = parts.get(1).and_then(|s| s.parse::<f64>().ok());
+                    (lat, lon)
+                })
+                .unwrap_or((None, None));
 
             GeolocationDetails {
                 ip: Some(ip.to_string()),
+                hostname: self.hostname,
                 country_code,
                 country,
+                continent,
                 continent_code,
                 region,
                 city,
@@ -288,9 +359,10 @@ mod provider_impl {
                 longitude,
                 timezone,
                 currency_code,
-                isp,
+                isp: self.isp,
                 org,
                 asn,
+                asn_name,
                 is_proxy: self.proxy,
                 is_tor: self.tor,
                 ..Default::default()
@@ -349,10 +421,12 @@ mod provider_impl {
         pub(super) fn into_details(self, ip: &str) -> GeolocationDetails {
             let country_clone = self.country.clone();
             let country_code = self.country.as_ref().and_then(|c| c.iso_code.clone());
-            let country = self.country
+            let country = self
+                .country
                 .and_then(|c| c.names)
                 .and_then(|n| n.get("en").cloned());
-            let continent_code = country_clone.as_ref()
+            let continent_code = country_clone
+                .as_ref()
                 .and_then(|c| c.continent.as_ref())
                 .and_then(|ct| ct.code.clone());
             let continent = country_clone

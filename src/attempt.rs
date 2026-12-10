@@ -1,11 +1,11 @@
 //! Login attempt model — represents a single authentication attempt.
 
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 /// Risk level for a login attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RiskLevel {
+    #[default]
     Low,
     Medium,
     High,
@@ -29,12 +29,6 @@ impl RiskLevel {
             RiskLevel::Medium => 40,
             RiskLevel::High => 70,
         }
-    }
-}
-
-impl Default for RiskLevel {
-    fn default() -> Self {
-        RiskLevel::Low
     }
 }
 

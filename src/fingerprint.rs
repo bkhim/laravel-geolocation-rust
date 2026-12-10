@@ -77,12 +77,12 @@ fn normalise_user_agent(ua: &str) -> String {
         .replace_all(&lower, "")
         .to_string();
     // Collapse whitespace
-    let normalised = regex::Regex::new(r"\s+")
+
+    regex::Regex::new(r"\s+")
         .unwrap()
         .replace_all(&normalised, " ")
         .trim()
-        .to_string();
-    normalised
+        .to_string()
 }
 
 /// Hash a string using SHA-256.

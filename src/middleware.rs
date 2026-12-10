@@ -5,16 +5,14 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     middleware::Next,
     response::Response,
 };
 use std::collections::HashSet;
-use std::net::IpAddr;
 use std::sync::Arc;
-use tracing::{debug, warn};
+use tracing::warn;
 
-use crate::attempt::LoginAttempt;
 use crate::cache::CacheStore;
 use crate::provider::GeolocationProvider;
 use crate::reputation::IpReputation;
@@ -42,18 +40,29 @@ impl GeoAllow {
         Self { allowed }
     }
 
+    /// Build the middleware state, wiring in a provider for country lookup.
+    pub fn into_state(
+        self,
+        provider: Option<Arc<dyn GeolocationProvider + Send + Sync>>,
+    ) -> GeoAllowState {
+        GeoAllowState {
+            allowed: self.allowed,
+            provider,
+        }
+    }
+
     pub async fn middleware(
         State(state): State<Arc<GeoAllowState>>,
         req: Request,
         next: Next,
     ) -> Result<Response, StatusCode> {
         let ip = extract_ip(&req);
-        let country = state.lookup_country(ip.as_ref().map(|s| s.as_str())).await;
+        let country = state.lookup_country(ip.as_deref()).await;
 
-        if let Some(cc) = &country {
-            if state.allowed.contains(cc) || state.allowed.contains(&continent_code(cc)) {
-                return Ok(next.run(req).await);
-            }
+        if let Some(cc) = &country
+            && (state.allowed.contains(cc) || state.allowed.contains(&continent_code(cc)))
+        {
+            return Ok(next.run(req).await);
         }
 
         warn!(ip = %ip.unwrap_or_default(), "GeoAllow: access denied");
@@ -86,19 +95,30 @@ impl GeoDeny {
         Self { denied }
     }
 
+    /// Build the middleware state, wiring in a provider for country lookup.
+    pub fn into_state(
+        self,
+        provider: Option<Arc<dyn GeolocationProvider + Send + Sync>>,
+    ) -> GeoDenyState {
+        GeoDenyState {
+            denied: self.denied,
+            provider,
+        }
+    }
+
     pub async fn middleware(
         State(state): State<Arc<GeoDenyState>>,
         req: Request,
         next: Next,
     ) -> Result<Response, StatusCode> {
         let ip = extract_ip(&req);
-        let country = state.lookup_country(ip.as_ref().map(|s| s.as_str())).await;
+        let country = state.lookup_country(ip.as_deref()).await;
 
-        if let Some(cc) = &country {
-            if state.denied.contains(cc) || state.denied.contains(&continent_code(cc)) {
-                warn!(ip = %ip.unwrap_or_default(), "GeoDeny: access denied");
-                return Err(StatusCode::FORBIDDEN);
-            }
+        if let Some(cc) = &country
+            && (state.denied.contains(cc) || state.denied.contains(&continent_code(cc)))
+        {
+            warn!(ip = %ip.unwrap_or_default(), "GeoDeny: access denied");
+            return Err(StatusCode::FORBIDDEN);
         }
 
         Ok(next.run(req).await)
@@ -133,13 +153,27 @@ impl GeoRateLimit {
         }
     }
 
+    /// Build the middleware state, wiring in a cache and optional provider.
+    pub fn into_state(
+        self,
+        cache: Arc<dyn CacheStore + Send + Sync>,
+        provider: Option<Arc<dyn GeolocationProvider + Send + Sync>>,
+    ) -> GeoRateLimitState {
+        GeoRateLimitState {
+            max_attempts: self.max_attempts,
+            decay_minutes: self.decay_minutes,
+            cache,
+            provider,
+        }
+    }
+
     pub async fn middleware(
         State(state): State<Arc<GeoRateLimitState>>,
         req: Request,
         next: Next,
     ) -> Result<Response, StatusCode> {
         let ip = extract_ip(&req);
-        let country = state.lookup_country(ip.as_ref().map(|s| s.as_str())).await;
+        let country = state.lookup_country(ip.as_deref()).await;
         let key = format!("ratelimit:{}", country.unwrap_or_else(|| "*".into()));
 
         let current = state.cache.get(&key).await.unwrap_or_default();
@@ -190,7 +224,6 @@ impl GeoSecurity {
             auto_block: false,
         }
     }
-
     pub fn with_reputation(mut self, reputation: Arc<dyn IpReputation + Send + Sync>) -> Self {
         self.reputation = Some(reputation);
         self
@@ -226,18 +259,24 @@ impl GeoSecurity {
                 return Err(StatusCode::FORBIDDEN);
             }
 
-            if let Some(reputation) = &state.reputation {
-                if reputation.is_threat(ip) {
-                    warn!(ip = %ip, "GeoSecurity: threat detected");
-                    if state.auto_block {
-                        state.blocklist.write().unwrap().insert(ip.to_string());
-                    }
-                    return Err(StatusCode::FORBIDDEN);
+            if let Some(reputation) = &state.reputation
+                && reputation.is_threat(ip)
+            {
+                warn!(ip = %ip, "GeoSecurity: threat detected");
+                if state.auto_block {
+                    state.blocklist.write().unwrap().insert(ip.to_string());
                 }
+                return Err(StatusCode::FORBIDDEN);
             }
         }
 
         Ok(next.run(req).await)
+    }
+}
+
+impl Default for GeoSecurity {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -257,15 +296,15 @@ impl GeoSecurityState {
 /// Extract the client IP from a request.
 fn extract_ip(req: &Request) -> Option<String> {
     // Check forwarded headers first
-    if let Some(forwarded) = req.headers().get("x-forwarded-for") {
-        if let Some(val) = forwarded.to_str().ok() {
-            return Some(val.split(',').next().unwrap_or("").trim().to_string());
-        }
+    if let Some(forwarded) = req.headers().get("x-forwarded-for")
+        && let Ok(val) = forwarded.to_str()
+    {
+        return Some(val.split(',').next().unwrap_or("").trim().to_string());
     }
-    if let Some(real_ip) = req.headers().get("x-real-ip") {
-        if let Some(val) = real_ip.to_str().ok() {
-            return Some(val.to_string());
-        }
+    if let Some(real_ip) = req.headers().get("x-real-ip")
+        && let Ok(val) = real_ip.to_str()
+    {
+        return Some(val.to_string());
     }
 
     None

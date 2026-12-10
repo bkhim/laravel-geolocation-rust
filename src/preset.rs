@@ -1,6 +1,6 @@
 //! Presets — decide which checks run, thresholds, and actions per risk level.
 
-use crate::action::{LogAction, NotifyUserAction, SecurityAction};
+use crate::action::{LogAction, SecurityAction};
 use crate::attempt::LoginAttempt;
 use crate::check::SecurityCheck;
 use crate::check::{

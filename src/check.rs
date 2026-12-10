@@ -53,20 +53,41 @@ pub trait SecurityCheck: Send + Sync {
     fn check(&self, attempt: &LoginAttempt, options: &serde_json::Value) -> Option<CheckResult>;
 }
 
+/// Read a boolean flag the manager stored on the attempt's properties.
+///
+/// History-based checks are decided by the manager (which has access to
+/// [`AttemptHistory`](crate::history::AttemptHistory)) and expose their verdict
+/// as a property. Reading a property keeps the checks stateless and testable,
+/// and means they never fire when no history is available.
+fn property_bool(attempt: &LoginAttempt, key: &str) -> bool {
+    attempt
+        .properties
+        .as_ref()
+        .and_then(|p| p.get(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn property_str<'a>(attempt: &'a LoginAttempt, key: &str) -> Option<&'a str> {
+    attempt
+        .properties
+        .as_ref()
+        .and_then(|p| p.get(key))
+        .and_then(|v| v.as_str())
+}
+
 /// `NewDeviceCheck` — flags when the device fingerprint is new for the user.
+///
+/// The comparison against history is performed by the manager, which sets the
+/// `new_device` property.
 pub struct NewDeviceCheck;
 
 impl SecurityCheck for NewDeviceCheck {
     fn check(&self, attempt: &LoginAttempt, _options: &serde_json::Value) -> Option<CheckResult> {
-        let fingerprint = attempt.device_fingerprint.as_ref()?;
-        if attempt.device_fingerprint.is_none() {
+        attempt.device_fingerprint.as_ref()?;
+        if !property_bool(attempt, "new_device") {
             return None;
         }
-
-        // In a real implementation, this would check against the user's
-        // history via AttemptHistory. For now, we check if the attempt
-        // itself has a fingerprint that differs from any known one.
-        // The history check is done by the manager using AttemptHistory.
         Some(CheckResult::new("Login from a new device"))
     }
 }
@@ -76,10 +97,14 @@ pub struct NewIpCheck;
 
 impl SecurityCheck for NewIpCheck {
     fn check(&self, attempt: &LoginAttempt, _options: &serde_json::Value) -> Option<CheckResult> {
-        if attempt.ip.is_none() || attempt.ip_hash.is_none() {
+        attempt.ip_hash.as_ref()?;
+        if !property_bool(attempt, "new_ip") {
             return None;
         }
-        Some(CheckResult::new("Login from a new IP address"))
+        Some(CheckResult::new(format!(
+            "Login from a new IP address ({})",
+            attempt.ip.as_deref().unwrap_or("?")
+        )))
     }
 }
 
@@ -88,28 +113,32 @@ pub struct NewCountryCheck;
 
 impl SecurityCheck for NewCountryCheck {
     fn check(&self, attempt: &LoginAttempt, _options: &serde_json::Value) -> Option<CheckResult> {
-        if attempt.country_code.is_none() {
+        let country = attempt.country_code.as_deref()?;
+        if !property_bool(attempt, "new_country") {
             return None;
         }
-        Some(CheckResult::new("Login from a new country"))
+        Some(CheckResult::new(format!(
+            "Login from a new country ({country})"
+        )))
     }
 }
 
-/// `MultipleCountriesCheck` — flags when another country was seen within the window.
+/// `MultipleCountriesCheck` — flags when another country was seen recently.
 pub struct MultipleCountriesCheck;
 
 impl SecurityCheck for MultipleCountriesCheck {
-    fn check(&self, attempt: &LoginAttempt, options: &serde_json::Value) -> Option<CheckResult> {
-        if attempt.country_code.is_none() {
+    fn check(&self, attempt: &LoginAttempt, _options: &serde_json::Value) -> Option<CheckResult> {
+        let country = attempt.country_code.as_deref()?;
+        if !property_bool(attempt, "multiple_countries") {
             return None;
         }
-        let window = options.get("window_minutes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(60);
-        Some(CheckResult::with_score(
-            format!("Login from {} shortly after another country", attempt.country_code.as_deref().unwrap_or("?")),
-            40,
-        ))
+        let others = property_str(attempt, "recent_countries").unwrap_or("");
+        let message = if others.is_empty() {
+            format!("Login from {country} shortly after another country")
+        } else {
+            format!("Login from {country} shortly after {others}")
+        };
+        Some(CheckResult::with_score(message, 40))
     }
 }
 
@@ -117,15 +146,16 @@ impl SecurityCheck for MultipleCountriesCheck {
 pub struct ImpossibleTravelCheck;
 
 impl SecurityCheck for ImpossibleTravelCheck {
-    fn check(&self, attempt: &LoginAttempt, options: &serde_json::Value) -> Option<CheckResult> {
-        if attempt.latitude.is_none() || attempt.longitude.is_none() {
+    fn check(&self, attempt: &LoginAttempt, _options: &serde_json::Value) -> Option<CheckResult> {
+        attempt.latitude?;
+        attempt.longitude?;
+        if !property_bool(attempt, "impossible_travel") {
             return None;
         }
-        let max_speed = options.get("max_speed")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1000);
+        let distance = property_str(attempt, "travel_distance_km").unwrap_or("?");
+        let hours = property_str(attempt, "travel_minutes").unwrap_or("?");
         Some(CheckResult::with_score(
-            format!("Impossible travel: speed exceeds {} km/h", max_speed),
+            format!("Impossible travel: {distance} km in {hours} minutes"),
             60,
         ))
     }
@@ -139,7 +169,8 @@ impl SecurityCheck for CountryCheck {
         let country = attempt.country_code.as_deref()?;
         let country = country.to_uppercase();
 
-        let blocked: Vec<String> = options.get("block")
+        let blocked: Vec<String> = options
+            .get("block")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
@@ -148,7 +179,8 @@ impl SecurityCheck for CountryCheck {
             })
             .unwrap_or_default();
 
-        let allow: Vec<String> = options.get("allow")
+        let allow: Vec<String> = options
+            .get("allow")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
@@ -158,7 +190,9 @@ impl SecurityCheck for CountryCheck {
             .unwrap_or_default();
 
         if blocked.contains(&country) {
-            return Some(CheckResult::new(format!("Login from blocked country ({country})")));
+            return Some(CheckResult::new(format!(
+                "Login from blocked country ({country})"
+            )));
         }
 
         if !allow.is_empty() && !allow.contains(&country) {
@@ -176,26 +210,29 @@ pub struct FailedAttemptsCheck;
 
 impl SecurityCheck for FailedAttemptsCheck {
     fn check(&self, attempt: &LoginAttempt, options: &serde_json::Value) -> Option<CheckResult> {
-        let max_failures = options.get("max_failures")
+        let max_failures = options
+            .get("max_failures")
             .and_then(|v| v.as_u64())
             .unwrap_or(5) as u32;
-        let window = options.get("window_minutes")
+        let window = options
+            .get("window_minutes")
             .and_then(|v| v.as_u64())
             .unwrap_or(15);
 
         // The actual failure count is computed by the manager via AttemptHistory.
         // Here we return a result if the attempt has a failure context indicating
         // the threshold was met.
-        if let Some(count) = attempt.properties.as_ref()
+        if let Some(count) = attempt
+            .properties
+            .as_ref()
             .and_then(|p| p.get("failure_count"))
             .and_then(|v| v.as_u64())
+            && count >= max_failures.into()
         {
-            if count >= max_failures.into() {
-                return Some(CheckResult::with_score(
-                    format!("{} failed logins in the last {window} minutes", count),
-                    30,
-                ));
-            }
+            return Some(CheckResult::with_score(
+                format!("{} failed logins in the last {window} minutes", count),
+                30,
+            ));
         }
 
         None
@@ -207,23 +244,29 @@ pub struct CredentialStuffingCheck;
 
 impl SecurityCheck for CredentialStuffingCheck {
     fn check(&self, attempt: &LoginAttempt, options: &serde_json::Value) -> Option<CheckResult> {
-        let max_accounts = options.get("max_accounts")
+        let max_accounts = options
+            .get("max_accounts")
             .and_then(|v| v.as_u64())
             .unwrap_or(5) as u32;
-        let window = options.get("window_minutes")
+        let window = options
+            .get("window_minutes")
             .and_then(|v| v.as_u64())
             .unwrap_or(60);
 
-        if let Some(count) = attempt.properties.as_ref()
+        if let Some(count) = attempt
+            .properties
+            .as_ref()
             .and_then(|p| p.get("distinct_accounts"))
             .and_then(|v| v.as_u64())
+            && count >= max_accounts.into()
         {
-            if count >= max_accounts.into() {
-                return Some(CheckResult::with_score(
-                    format!("Failed logins for {} accounts in the last {window} minutes", count),
-                    40,
-                ));
-            }
+            return Some(CheckResult::with_score(
+                format!(
+                    "Failed logins for {} accounts in the last {window} minutes",
+                    count
+                ),
+                40,
+            ));
         }
 
         None
@@ -234,24 +277,11 @@ impl SecurityCheck for CredentialStuffingCheck {
 pub struct UnusualTimeCheck;
 
 impl SecurityCheck for UnusualTimeCheck {
-    fn check(&self, attempt: &LoginAttempt, options: &serde_json::Value) -> Option<CheckResult> {
-        let min_history = options.get("min_history")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5);
-        let tolerance = options.get("tolerance_hours")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1);
-
-        // The known hours are computed by the manager via AttemptHistory.
-        // Here we check if the attempt has an unusual time flag.
-        if attempt.properties.as_ref()
-            .and_then(|p| p.get("unusual_time"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            let hour = attempt.created_at
-                .and_then(|dt| Some(dt.hour()))
-                .unwrap_or(0);
+    fn check(&self, attempt: &LoginAttempt, _options: &serde_json::Value) -> Option<CheckResult> {
+        // The manager decides whether the hour is unusual using AttemptHistory
+        // and records the verdict as the `unusual_time` property.
+        if property_bool(attempt, "unusual_time") {
+            let hour = attempt.created_at.map(|dt| dt.hour()).unwrap_or(0);
             return Some(CheckResult::with_score(
                 format!("Login at an unusual time ({hour:02}:00)"),
                 15,
@@ -289,18 +319,21 @@ pub struct IpReputationCheck;
 
 impl SecurityCheck for IpReputationCheck {
     fn check(&self, attempt: &LoginAttempt, _options: &serde_json::Value) -> Option<CheckResult> {
-        if attempt.ip.is_none() {
-            return None;
-        }
+        attempt.ip.as_ref()?;
 
         // The reputation check is performed by the manager via IpReputation.
         // Here we check if the attempt has a reputation flag.
-        if attempt.properties.as_ref()
+        if attempt
+            .properties
+            .as_ref()
             .and_then(|p| p.get("reputation_threat"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            return Some(CheckResult::with_score("IP address has a bad reputation", 50));
+            return Some(CheckResult::with_score(
+                "IP address has a bad reputation",
+                50,
+            ));
         }
 
         None
@@ -382,7 +415,9 @@ mod tests {
     fn suspicious_user_agent_normal() {
         let check = SuspiciousUserAgentCheck;
         let attempt = LoginAttempt {
-            user_agent: Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36".into()),
+            user_agent: Some(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36".into(),
+            ),
             ..Default::default()
         };
         let result = check.check(&attempt, &serde_json::Value::Null);
@@ -397,5 +432,101 @@ mod tests {
 
         let result = CheckResult::with_score("Test reason", 50);
         assert_eq!(result.score_override, Some(50));
+    }
+
+    #[test]
+    fn history_checks_stay_quiet_without_flags() {
+        let mut attempt = LoginAttempt::new();
+        attempt.device_fingerprint = Some("fp".into());
+        attempt.ip = Some("8.8.8.8".into());
+        attempt.ip_hash = Some("hash".into());
+        attempt.country_code = Some("US".into());
+        attempt.latitude = Some(37.0);
+        attempt.longitude = Some(-122.0);
+
+        // No manager-computed flags: every history check must stay quiet.
+        assert!(
+            NewDeviceCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_none()
+        );
+        assert!(
+            NewIpCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_none()
+        );
+        assert!(
+            NewCountryCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_none()
+        );
+        assert!(
+            MultipleCountriesCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_none()
+        );
+        assert!(
+            ImpossibleTravelCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn history_checks_fire_when_flags_set() {
+        let mut attempt = LoginAttempt::new();
+        attempt.device_fingerprint = Some("fp".into());
+        attempt.ip = Some("8.8.8.8".into());
+        attempt.ip_hash = Some("hash".into());
+        attempt.country_code = Some("US".into());
+        attempt.latitude = Some(37.0);
+        attempt.longitude = Some(-122.0);
+        attempt.properties = Some(serde_json::json!({
+            "new_device": true,
+            "new_ip": true,
+            "new_country": true,
+            "multiple_countries": true,
+            "recent_countries": "DE",
+            "impossible_travel": true,
+            "travel_distance_km": "8000",
+            "travel_minutes": "60",
+        }));
+
+        assert!(
+            NewDeviceCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_some()
+        );
+        assert!(
+            NewIpCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_some()
+        );
+        assert!(
+            NewCountryCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_some()
+        );
+        assert!(
+            MultipleCountriesCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_some()
+        );
+        assert!(
+            ImpossibleTravelCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn new_device_requires_fingerprint() {
+        let mut attempt = LoginAttempt::new();
+        attempt.properties = Some(serde_json::json!({ "new_device": true }));
+        assert!(
+            NewDeviceCheck
+                .check(&attempt, &serde_json::Value::Null)
+                .is_none()
+        );
     }
 }

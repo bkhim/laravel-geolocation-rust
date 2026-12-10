@@ -50,16 +50,15 @@ impl SecurityAction for NotifyUserAction {
             return;
         }
 
-        let email = attempt.authenticatable_id.as_deref()
-            .and_then(|id| {
-                // In a real implementation, this would look up the user's email
-                // from the authenticatable. For now, we use the ID as a placeholder.
-                if id.contains('@') {
-                    Some(id.to_string())
-                } else {
-                    None
-                }
-            });
+        let email = attempt.authenticatable_id.as_deref().and_then(|id| {
+            // In a real implementation, this would look up the user's email
+            // from the authenticatable. For now, we use the ID as a placeholder.
+            if id.contains('@') {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        });
 
         match email {
             Some(email) => {

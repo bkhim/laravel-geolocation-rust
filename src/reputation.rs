@@ -1,6 +1,5 @@
 //! IP reputation — trait and implementations for threat detection.
 
-use async_trait::async_trait;
 use std::collections::HashSet;
 use tracing::{debug, warn};
 
@@ -15,7 +14,10 @@ pub struct IpReputationResult {
 
 impl IpReputationResult {
     pub fn new(is_tor: bool, abuse_score: u32) -> Self {
-        Self { is_tor, abuse_score }
+        Self {
+            is_tor,
+            abuse_score,
+        }
     }
 
     /// Returns `true` if the IP is considered a threat.
@@ -53,7 +55,7 @@ impl IpReputation for NullReputation {
         false
     }
 
-    fn details(&self, ip: &str) -> Option<IpReputationResult> {
+    fn details(&self, _ip: &str) -> Option<IpReputationResult> {
         None
     }
 }
@@ -123,6 +125,7 @@ impl IpReputation for TorReputation {
 }
 
 /// `AbuseIpdbReputation` — uses AbuseIPDB through a threat intelligence service.
+#[allow(dead_code)] // Fields are retained for a future async implementation.
 pub struct AbuseIpdbReputation {
     api_key: String,
     min_confidence: u32,
@@ -147,7 +150,7 @@ impl IpReputation for AbuseIpdbReputation {
         }
     }
 
-    fn details(&self, ip: &str) -> Option<IpReputationResult> {
+    fn details(&self, _ip: &str) -> Option<IpReputationResult> {
         // This would make an HTTP request to AbuseIPDB in a real implementation.
         // For now, return None (no data) since we can't make sync HTTP requests.
         warn!("AbuseIpdbReputation details() called - async HTTP not supported in sync context");
