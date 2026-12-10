@@ -1,6 +1,8 @@
 //! Security actions — trait and implementations for responding to suspicious logins.
 
 use crate::attempt::LoginAttempt;
+use crate::mail::{Mailer, SuspiciousLoginMail};
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 /// Something that happens in response to a suspicious login.
@@ -12,10 +14,11 @@ pub trait SecurityAction: Send + Sync {
     fn handle(&self, attempt: &LoginAttempt);
 }
 
-/// `NotifyUserAction` — emails the account owner about a suspicious login.
+/// `NotifyUserAction` — notifies the account owner about a suspicious login.
 pub struct NotifyUserAction {
     enabled: bool,
     mailable: Option<String>,
+    mailer: Option<Arc<dyn Mailer>>,
 }
 
 impl NotifyUserAction {
@@ -23,6 +26,7 @@ impl NotifyUserAction {
         Self {
             enabled: true,
             mailable: None,
+            mailer: None,
         }
     }
 
@@ -33,6 +37,12 @@ impl NotifyUserAction {
 
     pub fn with_mailable(mut self, mailable: impl Into<String>) -> Self {
         self.mailable = Some(mailable.into());
+        self
+    }
+
+    /// Deliver notifications through the given mailer.
+    pub fn with_mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
+        self.mailer = Some(mailer);
         self
     }
 }
@@ -50,6 +60,21 @@ impl SecurityAction for NotifyUserAction {
             return;
         }
 
+        if let Some(mailable) = &self.mailable {
+            debug!("NotifyUserAction: using mailable {}", mailable);
+        }
+
+        if let Some(mailer) = &self.mailer {
+            let mail = SuspiciousLoginMail::new(attempt.clone());
+            debug!(
+                "NotifyUserAction: dispatching '{}' to user {:?}",
+                mail.subject, attempt.authenticatable_id
+            );
+            mailer.send(&mail);
+            return;
+        }
+
+        // No mailer configured: keep the legacy debug-only behaviour.
         let email = attempt.authenticatable_id.as_deref().and_then(|id| {
             // In a real implementation, this would look up the user's email
             // from the authenticatable. For now, we use the ID as a placeholder.
@@ -66,11 +91,6 @@ impl SecurityAction for NotifyUserAction {
                     "NotifyUserAction: sending suspicious login email to {}",
                     email
                 );
-                // In production, this would send a mail via a mailer crate.
-                // The mailable config determines which template to use.
-                if let Some(mailable) = &self.mailable {
-                    debug!("NotifyUserAction: using mailable {}", mailable);
-                }
             }
             None => {
                 debug!("NotifyUserAction: no email address found, skipping");

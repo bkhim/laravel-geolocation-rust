@@ -14,6 +14,8 @@ pub struct GeolocationDetails {
     pub city: Option<String>,
     /// Region / state name.
     pub region: Option<String>,
+    /// ISO 3166-2 region code (e.g. "CA").
+    pub region_code: Option<String>,
     /// Country name.
     pub country: Option<String>,
     /// ISO 3166-1 alpha-2 country code (e.g. "US").
@@ -30,8 +32,14 @@ pub struct GeolocationDetails {
     pub longitude: Option<f64>,
     /// IANA timezone (e.g. "America/New_York").
     pub timezone: Option<String>,
+    /// Timezone offset from UTC in hours (e.g. -8.0).
+    pub timezone_offset: Option<f64>,
+    /// Currency name (e.g. "US Dollar").
+    pub currency: Option<String>,
     /// Currency code (e.g. "USD").
     pub currency_code: Option<String>,
+    /// Currency symbol (e.g. "$").
+    pub currency_symbol: Option<String>,
     /// ISP name.
     pub isp: Option<String>,
     /// Organization name.
@@ -93,6 +101,11 @@ impl GeolocationDetails {
         } else {
             Some(parts.join(", "))
         }
+    }
+
+    /// Returns the currency code when present, falling back to the currency name.
+    pub fn currency_code_or_name(&self) -> Option<&str> {
+        self.currency_code.as_deref().or(self.currency.as_deref())
     }
 }
 

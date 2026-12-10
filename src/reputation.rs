@@ -1,7 +1,10 @@
 //! IP reputation — trait and implementations for threat detection.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use tracing::{debug, warn};
+
+use crate::cache::CacheStore;
 
 /// Result of an IP reputation check.
 #[derive(Debug, Clone)]
@@ -33,6 +36,11 @@ pub trait IpReputation: Send + Sync {
 
     /// Get detailed reputation information.
     fn details(&self, ip: &str) -> Option<IpReputationResult>;
+
+    /// Driver name, used for cache keys.
+    fn name(&self) -> &str {
+        "unknown"
+    }
 }
 
 /// `NullReputation` — no reputation data, always returns false.
@@ -57,6 +65,10 @@ impl IpReputation for NullReputation {
 
     fn details(&self, _ip: &str) -> Option<IpReputationResult> {
         None
+    }
+
+    fn name(&self) -> &str {
+        "null"
     }
 }
 
@@ -122,6 +134,10 @@ impl IpReputation for TorReputation {
             None
         }
     }
+
+    fn name(&self) -> &str {
+        "tor"
+    }
 }
 
 /// `AbuseIpdbReputation` — uses AbuseIPDB through a threat intelligence service.
@@ -156,6 +172,63 @@ impl IpReputation for AbuseIpdbReputation {
         warn!("AbuseIpdbReputation details() called - async HTTP not supported in sync context");
         None
     }
+
+    fn name(&self) -> &str {
+        "abuseipdb"
+    }
+}
+
+/// Wraps an [`IpReputation`] driver with optional caching.
+///
+/// Mirrors the PHP `IpReputationManager`. The underlying driver is synchronous;
+/// the manager is async so it can read/write an async [`CacheStore`]. For
+/// AbuseIPDB (HTTP) use [`crate::threat_intel::ThreatIntelligenceService`].
+pub struct IpReputationManager<D: IpReputation> {
+    driver: D,
+    cache: Option<Arc<dyn CacheStore>>,
+    ttl: u64,
+}
+
+impl<D: IpReputation> IpReputationManager<D> {
+    pub fn new(driver: D) -> Self {
+        Self {
+            driver,
+            cache: None,
+            ttl: 86_400,
+        }
+    }
+
+    pub fn with_cache(mut self, cache: Arc<dyn CacheStore>, ttl_seconds: u64) -> Self {
+        self.cache = Some(cache);
+        self.ttl = ttl_seconds;
+        self
+    }
+
+    fn cache_key(&self, ip: &str) -> String {
+        format!("geolocation:ip-reputation:{}:{}", self.driver.name(), ip)
+    }
+
+    /// Cached threat check.
+    pub async fn is_threat(&self, ip: &str) -> bool {
+        let key = self.cache_key(ip);
+        if let Some(cache) = &self.cache
+            && let Some(value) = cache.get(&key).await
+        {
+            return value == "1";
+        }
+
+        let threat = self.driver.is_threat(ip);
+        if let Some(cache) = &self.cache {
+            cache
+                .set(&key, if threat { "1" } else { "0" }, self.ttl)
+                .await;
+        }
+        threat
+    }
+
+    pub fn details(&self, ip: &str) -> Option<IpReputationResult> {
+        self.driver.details(ip)
+    }
 }
 
 #[cfg(test)]
@@ -186,5 +259,46 @@ mod tests {
         let rep = TorReputation::default();
         assert!(!rep.is_threat("8.8.8.8"));
         assert!(rep.details("8.8.8.8").is_none());
+    }
+
+    #[tokio::test]
+    async fn manager_caches_threat_result() {
+        use crate::cache::MemoryCache;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counting {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl IpReputation for Counting {
+            fn is_threat(&self, _ip: &str) -> bool {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+
+            fn details(&self, _ip: &str) -> Option<IpReputationResult> {
+                Some(IpReputationResult::new(true, 100))
+            }
+
+            fn name(&self) -> &str {
+                "counting"
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let manager = IpReputationManager::new(Counting {
+            calls: calls.clone(),
+        })
+        .with_cache(Arc::new(MemoryCache::new()), 60);
+
+        assert!(manager.is_threat("8.8.8.8").await);
+        assert!(manager.is_threat("8.8.8.8").await);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn manager_null_driver_never_threat() {
+        let manager = IpReputationManager::new(NullReputation);
+        assert!(!manager.is_threat("8.8.8.8").await);
     }
 }

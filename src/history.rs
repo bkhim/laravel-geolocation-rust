@@ -25,6 +25,8 @@ pub struct HistoryEntry {
     pub ip_hash: Option<String>,
     /// ISO country code reported by the provider.
     pub country_code: Option<String>,
+    /// City name reported by the provider.
+    pub city: Option<String>,
     /// Latitude, when the provider returned coordinates.
     pub latitude: Option<f64>,
     /// Longitude, when the provider returned coordinates.
@@ -46,6 +48,7 @@ impl HistoryEntry {
             ip: attempt.ip.clone(),
             ip_hash: attempt.ip_hash.clone(),
             country_code: attempt.country_code.clone(),
+            city: attempt.city.clone(),
             latitude: attempt.latitude,
             longitude: attempt.longitude,
             device_fingerprint: attempt.device_fingerprint.clone(),
@@ -127,6 +130,14 @@ pub trait AttemptHistory: Send + Sync {
 
     /// Hours of day (0-23) at which the user has logged in successfully.
     fn known_hours(&self, key: &str, before: DateTime<Utc>) -> Vec<u32>;
+
+    /// Entries for the user at or after `since`.
+    ///
+    /// The default returns nothing so existing implementations keep compiling;
+    /// the anomaly detector needs this to inspect recent locations.
+    fn recent_entries(&self, _key: &str, _since: DateTime<Utc>) -> Vec<HistoryEntry> {
+        Vec::new()
+    }
 
     /// Remove all history.
     fn clear(&self);
@@ -271,6 +282,14 @@ impl AttemptHistory for MemoryHistory {
         hours.sort_unstable();
         hours.dedup();
         hours
+    }
+
+    fn recent_entries(&self, key: &str, since: DateTime<Utc>) -> Vec<HistoryEntry> {
+        self.read()
+            .iter()
+            .filter(|e| e.user_key == key && e.created_at >= since)
+            .cloned()
+            .collect()
     }
 
     fn clear(&self) {
