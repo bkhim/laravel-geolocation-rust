@@ -1,4 +1,4 @@
-# laravel_geolocation
+# bkhim-laravel-geolocation
 
 Rust port of [`bkhim/laravel-geolocation`](https://github.com/bkhim/laravel-geolocation) for
 [Laravel Rust](https://laravel.com/rust): IP geolocation, suspicious-login detection,
@@ -12,7 +12,7 @@ device fingerprints, risk scoring, and Axum middleware.
 
 ```toml
 [dependencies]
-laravel_geolocation = "0.1"
+bkhim-laravel-geolocation = "0.1"
 ```
 
 ## Quick start
